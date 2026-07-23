@@ -1,0 +1,164 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Semantic version without the v prefix"
+        required: true
+        default: "1.0.0"
+        type: string
+      build_number:
+        description: "CFBundleVersion"
+        required: false
+        default: "1"
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}-${{ inputs.version || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build and publish macOS app
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+      CSC_LINK: ${{ secrets.CSC_LINK }}
+      CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+      APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve release metadata
+        shell: zsh {0}
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_BUILD_NUMBER: ${{ inputs.build_number }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            tag="$REF_NAME"
+            version="${tag#v}"
+            build_number="$RUN_NUMBER"
+          else
+            version="${INPUT_VERSION#v}"
+            tag="v${version}"
+            build_number="${INPUT_BUILD_NUMBER:-$RUN_NUMBER}"
+          fi
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]
+          [[ "$build_number" =~ ^[1-9][0-9]*$ ]]
+          {
+            print "BREEZE_VERSION=$version"
+            print "BREEZE_BUILD_NUMBER=$build_number"
+            print "BREEZE_RELEASE_TAG=$tag"
+            print "BREEZE_ARCH=arm64"
+          } >> "$GITHUB_ENV"
+
+      - name: Import Developer ID certificate when available
+        id: signing
+        shell: zsh {0}
+        run: |
+          set -euo pipefail
+          if [[ -z "${CSC_LINK:-}" || -z "${CSC_KEY_PASSWORD:-}" ]]; then
+            print "Developer ID secret is not available; publishing an ad-hoc signed build."
+            print "signed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          certificate_path="$RUNNER_TEMP/breezebuddy-developer-id.p12"
+          keychain_path="$RUNNER_TEMP/breezebuddy-signing.keychain-db"
+          keychain_password="$(openssl rand -base64 32)"
+          certificate_data="$CSC_LINK"
+          [[ "$certificate_data" == data:*base64,* ]] && certificate_data="${certificate_data#*,}"
+          print -rn -- "$certificate_data" | base64 --decode > "$certificate_path"
+          security create-keychain -p "$keychain_password" "$keychain_path"
+          security set-keychain-settings -lut 21600 "$keychain_path"
+          security unlock-keychain -p "$keychain_password" "$keychain_path"
+          security import "$certificate_path" \
+            -k "$keychain_path" \
+            -P "$CSC_KEY_PASSWORD" \
+            -T /usr/bin/codesign \
+            -T /usr/bin/security
+          security set-key-partition-list \
+            -S apple-tool:,apple:,codesign: \
+            -s \
+            -k "$keychain_password" \
+            "$keychain_path" >/dev/null
+          security list-keychains -d user -s "$keychain_path"
+          identity="$(security find-identity -v -p codesigning "$keychain_path" | \
+            sed -n 's/.*"\(Developer ID Application:.*\)"/\1/p' | head -n 1)"
+          [[ -n "$identity" ]]
+          {
+            print "CODE_SIGN_IDENTITY=$identity"
+            print "BREEZE_KEYCHAIN_PATH=$keychain_path"
+            print "BREEZE_CERTIFICATE_PATH=$certificate_path"
+          } >> "$GITHUB_ENV"
+          print "signed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Build release assets
+        shell: zsh {0}
+        env:
+          SIGNED: ${{ steps.signing.outputs.signed }}
+        run: |
+          set -euo pipefail
+          notarize=0
+          if [[ "$SIGNED" == "true" &&
+                -n "${APPLE_ID:-}" &&
+                -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" &&
+                -n "${APPLE_TEAM_ID:-}" ]]; then
+            notarize=1
+          fi
+          NOTARIZE="$notarize" ./Scripts/release-app.sh
+
+      - name: Publish GitHub Release
+        id: publish
+        shell: zsh {0}
+        run: |
+          set -euo pipefail
+          release_dir=".build/releases/${BREEZE_VERSION}-${BREEZE_BUILD_NUMBER}"
+          notes="ReleaseNotes/${BREEZE_VERSION}.md"
+          assets=(
+            "$release_dir/BreezeBuddy-${BREEZE_VERSION}-macos-${BREEZE_ARCH}.dmg"
+            "$release_dir/BreezeBuddy-${BREEZE_VERSION}-macos-${BREEZE_ARCH}.zip"
+            "$release_dir/SHA256SUMS"
+          )
+          if [[ ! -f "$notes" ]]; then
+            notes="$RUNNER_TEMP/release-notes.md"
+            print "# 小风扇 ${BREEZE_VERSION}\n\nmacOS 桌面小风扇。" > "$notes"
+          fi
+          if gh release view "$BREEZE_RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$BREEZE_RELEASE_TAG" "${assets[@]}" --clobber
+            gh release edit "$BREEZE_RELEASE_TAG" \
+              --title "小风扇 ${BREEZE_VERSION}" \
+              --notes-file "$notes"
+          else
+            gh release create "$BREEZE_RELEASE_TAG" "${assets[@]}" \
+              --title "小风扇 ${BREEZE_VERSION}" \
+              --notes-file "$notes"
+          fi
+
+      - name: Remove temporary signing material
+        if: always()
+        shell: zsh {0}
+        run: |
+          set +e
+          if [[ -n "${BREEZE_KEYCHAIN_PATH:-}" && -f "$BREEZE_KEYCHAIN_PATH" ]]; then
+            security delete-keychain "$BREEZE_KEYCHAIN_PATH"
+          fi
+          [[ -n "${BREEZE_CERTIFICATE_PATH:-}" ]] && rm -f "$BREEZE_CERTIFICATE_PATH"
